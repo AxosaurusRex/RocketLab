@@ -1,0 +1,1608 @@
+===== FILE: Installer\RocketLab.iss =====
+; Rocket Lab installer. Build it with Scripts\Build\publish_installer.ps1, which passes:
+;   /DAppVersion=x.y.z  /DPublishDir=<self-contained app>  /DPluginDll=<RocketLab.dll>  /DOutputDir=<folder>
+; Installs for the current user only; no administrator rights are needed.
+
+; This script uses Pascal Script types (THandle, NativeInt and others) that only exist in Inno Setup 7.
+; The compiler checks itself here, so an older compiler stops with a clear message whatever started it.
+#if Ver < 0x07000000
+  #error Rocket Lab's installer needs Inno Setup 7.0.0 or newer. Install it from https://jrsoftware.org/isdl.php
+#endif
+
+#ifndef AppVersion
+  #error AppVersion is not defined. Use Scripts\Build\publish_installer.ps1.
+#endif
+
+#define AppName "Rocket Lab"
+; Never change this: upgrades and uninstall are matched by it.
+#define AppGuid "8F4C2B71-3D9A-4E55-A0C6-5B7E19D2F846"
+
+[Setup]
+AppId={{{#AppGuid}}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher=Rocket Lab
+VersionInfoVersion={#AppVersion}
+DefaultDirName={localappdata}\Programs\RocketLab
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+; x64os, not x64compatible: x64compatible would also accept Windows on Arm, where Rocket League,
+; BakkesMod and this plugin have not been tested together. Widen this only after testing there.
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+MinVersion=10.0.17763
+OutputDir={#OutputDir}
+OutputBaseFilename=RocketLab-Setup
+SetupIconFile=..\WindowsCompanion\src\RocketLab.App\Assets\rocketlab.ico
+UninstallDisplayIcon={app}\RocketLab.exe
+UninstallDisplayName={#AppName}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+; The running companion is closed by the code below.
+CloseApplications=no
+SetupLogging=yes
+#ifdef Sign
+; A signing tool configured on the build machine. No key or password is stored here.
+SignTool=rocketlabsign
+SignedUninstaller=yes
+#endif
+
+[Tasks]
+Name: "autoload"; Description: "Load the Rocket Lab plugin when BakkesMod starts"; Check: HasBakkesMod
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+
+[Files]
+Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PluginDll}"; DestDir: "{code:BakkesModPlugins}"; DestName: "RocketLab.dll"; Flags: ignoreversion; Check: HasBakkesMod
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\RocketLab.exe"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\RocketLab.exe"; Tasks: desktopicon
+
+[Registry]
+; "Start with Windows" is set inside the app. This only removes it on uninstall.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "RocketLab"; Flags: uninsdeletevalue dontcreatekey
+
+[Run]
+Filename: "{app}\RocketLab.exe"; Description: "Start Rocket Lab"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// Windows file API, used only to test whether the plugin DLL can be opened for writing.
+// Declared as in the Windows documentation: DWORD flags, a pointer-sized THandle for HANDLE
+// values (32 or 64 bits wide, matching the Setup program), and a pointer-sized NativeInt for the
+// optional SECURITY_ATTRIBUTES pointer, which is always nil here. Never Longint for a handle.
+function Win32CreateFile(FileName: String; Access, Share: DWORD; Security: NativeInt;
+  Disposition, Flags: DWORD; Template: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+function Win32CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+function Win32SetFileAttributes(FileName: String; Attributes: DWORD): BOOL;
+  external 'SetFileAttributesW@kernel32.dll stdcall';
+
+const
+  AutoLoadLine = 'plugin load rocketlab';
+  CompanionMutex = 'RocketLabCompanionMutex';   // same name as MutexName in WindowsCompanion\src\RocketLab.App\App.xaml.cs
+  RecordSection = 'RocketLabAutoload';
+
+type
+  // What Rocket Lab knows about the one line it added to BakkesMod's plugins.cfg.
+  TOwnership = record
+    ConfigFile: String;     // the plugins.cfg that was changed (not whatever is detected later)
+    Offset: Integer;        // size in bytes of plugins.cfg before the change = where the added text starts
+    AddedEol: Integer;      // 1 if a line ending had to be added first because the file did not end with one
+    Eol: String;            // 'CRLF' or 'LF': copied from the file
+    PrefixSha256: String;   // SHA-256 of the first Offset bytes, i.e. of the file as it was
+  end;
+
+// ---------------------------------------------------------------- locations
+
+function BakkesModFolder: String;
+var
+  Path: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, 'Software\BakkesMod\AppPath', 'BakkesModPath', Path) and
+     DirExists(AddBackslash(Path) + 'plugins') then
+    Result := RemoveBackslashUnlessRoot(Path)
+  else if DirExists(ExpandConstant('{userappdata}\bakkesmod\bakkesmod\plugins')) then
+    Result := ExpandConstant('{userappdata}\bakkesmod\bakkesmod');
+end;
+
+function HasBakkesMod: Boolean;
+begin
+  Result := BakkesModFolder <> '';
+end;
+
+function BakkesModPlugins(Param: String): String;
+begin
+  Result := BakkesModFolder + '\plugins';
+end;
+
+function ConfigPath: String;
+begin
+  Result := BakkesModFolder + '\cfg\plugins.cfg';
+end;
+
+// The ownership record lives in {app}: upgrades keep it, and the uninstaller removes it only
+// after the line it describes has been dealt with.
+function RecordPath: String;
+begin
+  Result := ExpandConstant('{app}\autoload-ownership.ini');
+end;
+
+// Written by earlier test builds of this installer. Its content cannot be trusted, so it is
+// never used and never deleted.
+function LegacyFlagPath: String;
+begin
+  Result := ExpandConstant('{app}\autoload-added.flag');
+end;
+
+// A name that does not exist yet: Base + '.' + date and time (+ a counter).
+function UniquePath(const Base: String): String;
+var
+  Stamp: String;
+  N: Integer;
+begin
+  Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
+  Result := Base + '.' + Stamp;
+  N := 1;
+  while FileExists(Result) or DirExists(Result) do
+  begin
+    N := N + 1;
+    Result := Base + '.' + Stamp + '-' + IntToStr(N);
+  end;
+end;
+
+// Deletes a file this installer made itself. A copy of a read-only file is read-only too and
+// would otherwise refuse to be deleted.
+function DeleteOwnFile(const Path: String): Boolean;
+begin
+  Win32SetFileAttributes(Path, $80);   // FILE_ATTRIBUTE_NORMAL
+  Result := DeleteFile(Path);
+end;
+
+// ---------------------------------------------------------------- running programs
+
+// 0 = not running, 1 = running, 2 = could not be determined.
+function ProcessState(const ExeName: String): Integer;
+var
+  Locator, Service, Found: Variant;
+begin
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('', 'root\CIMV2');
+    Found := Service.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE Name = "' + ExeName + '"');
+    if Found.Count > 0 then
+      Result := 1
+    else
+      Result := 0;
+  except
+    Log('Could not check whether ' + ExeName + ' is running: ' + GetExceptionMessage);
+    Result := 2;
+  end;
+end;
+
+// '' when Rocket League and BakkesMod are both known to be closed, otherwise what to tell the
+// user. Not being able to tell counts as a reason to stop. Independent of whether BakkesMod's
+// folder was found: the programs can be running either way.
+function RunningProgramsProblem(const Action: String): String;
+var
+  Game, Mod_: Integer;
+begin
+  Result := '';
+  Game := ProcessState('RocketLeague.exe');
+  Mod_ := ProcessState('BakkesMod.exe');
+  if (Game = 2) or (Mod_ = 2) then
+    Result := 'Rocket Lab could not check whether Rocket League and BakkesMod are running, ' +
+      'so it will not ' + Action + ' now. Close Rocket League and BakkesMod, make sure Windows is ' +
+      'working normally (a restart may help), and try again.'
+  else if (Game = 1) and (Mod_ = 1) then
+    Result := 'Please close Rocket League and BakkesMod, then ' + Action + ' again.'
+  else if Game = 1 then
+    Result := 'Please close Rocket League, then ' + Action + ' again.'
+  else if Mod_ = 1 then
+    Result := 'Please close BakkesMod, then ' + Action + ' again.';
+end;
+
+// The value CreateFileW returns on failure (INVALID_HANDLE_VALUE, all bits set), obtained with calls
+// that Windows rejects before touching any file: dwCreationDisposition 0 is not one of the valid
+// values (1 to 5). The value therefore has exactly the type and width of a real result, in a 32-bit
+// or a 64-bit Setup. The call is made twice: a failed call gives the same value both times, while
+// real handles always differ. If anything else comes back, whatever could be open is closed
+// again (nothing leaks) and False is returned so that the caller does not trust the check. A failed
+// close during that cleanup is logged; the result is False either way, so the install stops.
+function GetInvalidHandle(var Invalid: THandle): Boolean;
+var
+  A, B: THandle;
+begin
+  A := Win32CreateFile('NUL', 0, 0, 0, 0, 0, 0);
+  B := Win32CreateFile('NUL', 0, 0, 0, 0, 0, 0);
+  Result := (A = B) and (A <> 0);
+  if Result then
+    Invalid := A
+  else
+  begin
+    Log('CreateFileW did not fail as expected while preparing the plugin file check.');
+    // Which value (if any) is a real handle is not known here, so each non-zero one is closed.
+    // A failure may only mean that the value was INVALID_HANDLE_VALUE; it is logged either way.
+    if A <> 0 then
+      if not Win32CloseHandle(A) then
+        Log('CloseHandle failed for the first unexpected value (it may only have been INVALID_HANDLE_VALUE).');
+    if (B <> 0) and (B <> A) then
+      if not Win32CloseHandle(B) then
+        Log('CloseHandle failed for the second unexpected value (it may only have been INVALID_HANDLE_VALUE).');
+  end;
+end;
+
+// True if the plugin must not be replaced: it cannot be opened for writing (some program has it
+// loaded, or it is protected), or the check itself could not be completed or cleaned up. Every
+// doubt counts as locked. Opening for writing changes nothing; with OPEN_EXISTING the file is not
+// truncated. An opened handle is always closed again, and a failed close stops the install.
+function PluginLocked: Boolean;
+var
+  Dll: String;
+  H, Invalid: THandle;
+begin
+  Result := False;
+  Dll := BakkesModPlugins('') + '\RocketLab.dll';
+  if not FileExists(Dll) then
+    Exit;
+  if not GetInvalidHandle(Invalid) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  H := Win32CreateFile(Dll, $40000000, 0, 0, 3, $80, 0);   // GENERIC_WRITE, no sharing, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+  if (H = Invalid) or (H = 0) then
+  begin
+    Log('The plugin cannot be opened for writing: ' + Dll);
+    Result := True;
+  end
+  else if not Win32CloseHandle(H) then
+  begin
+    Log('CloseHandle failed for ' + Dll + ', so the plugin file check cannot be trusted.');
+    Result := True;
+  end;
+end;
+
+// Asks a running companion to exit (RocketLab.exe --quit, handled in App.xaml.cs).
+// False if it is still running after 10 seconds.
+function CloseCompanion: Boolean;
+var
+  Code, Tries: Integer;
+begin
+  if CheckForMutexes(CompanionMutex) and FileExists(ExpandConstant('{app}\RocketLab.exe')) then
+  begin
+    Exec(ExpandConstant('{app}\RocketLab.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Tries := 0;
+    while CheckForMutexes(CompanionMutex) and (Tries < 100) do
+    begin
+      Sleep(100);
+      Tries := Tries + 1;
+    end;
+  end;
+  Result := not CheckForMutexes(CompanionMutex);
+end;
+
+function InitializeSetup: Boolean;
+var
+  Installed: String;
+  OldVersion, NewVersion: Int64;
+begin
+  Result := True;
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppGuid}' + '}_is1',
+                         'DisplayVersion', Installed) and
+     StrToVersion(Installed, OldVersion) and StrToVersion('{#AppVersion}', NewVersion) and
+     (ComparePackedVersion(OldVersion, NewVersion) > 0) then
+  begin
+    Result := SuppressibleMsgBox(
+      'A newer Rocket Lab (' + Installed + ') is installed. This installer contains {#AppVersion}.' + #13#10#13#10 +
+      'Installing an older version may not be able to open your history. Continue anyway?',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  end;
+end;
+
+procedure InitializeWizard;
+begin
+  if not HasBakkesMod then
+    SuppressibleMsgBox(
+      'BakkesMod was not found for this Windows account.' + #13#10#13#10 +
+      'The companion app will be installed, but not the in-game plugin. Install BakkesMod, ' +
+      'start it once, then run this installer again.', mbInformation, MB_OK, IDOK);
+end;
+
+// ---------------------------------------------------------------- plugin backup
+
+// Before the plugin is replaced, keep a copy of the one being replaced.
+// The copy is named after its content (first 12 hex digits of its SHA-256), so each different
+// version is kept once and installing the same plugin again adds nothing. Copies live in the
+// user data folder, which uninstalling keeps unless the user chooses to delete it. This code
+// never deletes a backup and never overwrites one: a file that already has the name but other
+// content is renamed to *.unexpected.<time> and kept. To roll back: close Rocket League and
+// BakkesMod, then copy a backup over plugins\RocketLab.dll.
+// Returns '' when there is nothing to back up or the backup is verified, else an error text.
+// Called before anything is changed, so an error cancels the install cleanly.
+function BackupPlugin: String;
+var
+  Existing, Folder, Target, Temp, Hash: String;
+begin
+  Result := '';
+  Existing := BakkesModPlugins('') + '\RocketLab.dll';
+  if not FileExists(Existing) then
+  begin
+    Log('No previous Rocket Lab plugin was found, so no backup was necessary.');
+    Exit;
+  end;
+  try
+    Hash := GetSHA256OfFile(Existing);
+    Folder := ExpandConstant('{localappdata}\RocketLab\plugin-backups');
+    Target := Folder + '\RocketLab-' + Copy(Hash, 1, 12) + '.dll.bak';
+    if not ForceDirectories(Folder) then
+      Result := 'Could not create the backup folder ' + Folder + '.'
+    else if DirExists(Target) then
+      Result := 'A folder is in the way of the backup file ' + Target + '.'
+    else if FileExists(Target) and (CompareText(GetSHA256OfFile(Target), Hash) = 0) then
+      Log('Previous plugin was already stored as ' + Target)
+    else
+    begin
+      if FileExists(Target) then
+      begin
+        // Same name, different content: keep it, do not write over it.
+        Temp := UniquePath(Target + '.unexpected');
+        if RenameFile(Target, Temp) then
+          Log('A file with the backup name had unexpected content and was kept as ' + Temp)
+        else
+          Result := 'A file named ' + Target + ' has unexpected content and could not be set aside.';
+      end;
+      if Result = '' then
+      begin
+        // Copy under a temporary name, verify, then give it the final name.
+        Temp := UniquePath(Target + '.part');
+        if not CopyFile(Existing, Temp, True) then
+          Result := 'Could not save a backup of your current Rocket Lab plugin to ' + Folder + '.'
+        else if CompareText(GetSHA256OfFile(Temp), Hash) <> 0 then
+        begin
+          Result := 'The backup of your current Rocket Lab plugin did not match the original.';
+          if not DeleteOwnFile(Temp) then
+            Log('Could not delete the failed backup copy ' + Temp);
+        end
+        else if not RenameFile(Temp, Target) then
+          Result := 'Could not finish the backup of your current Rocket Lab plugin (' + Temp + ').'
+        else if CompareText(GetSHA256OfFile(Target), Hash) <> 0 then
+          Result := 'The finished backup of your current Rocket Lab plugin did not match the original.'
+        else
+          Log('Previous plugin is safely stored as ' + Target);
+      end;
+    end;
+  except
+    Result := 'Could not back up your current Rocket Lab plugin: ' + GetExceptionMessage;
+  end;
+  if Result <> '' then
+    Log(Result);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  // Nothing has been changed yet; every problem found here cancels the install cleanly.
+  Result := RunningProgramsProblem('install');
+  if Result <> '' then
+    Exit;
+  if HasBakkesMod then
+  begin
+    if PluginLocked then
+    begin
+      Result := 'The Rocket Lab plugin in BakkesMod''s plugins folder is in use, cannot be written to, or could not be checked, ' +
+        'so it will not be replaced. Close Rocket League and BakkesMod (and any program that has the plugin ' +
+        'open) and try again.';
+      Exit;
+    end;
+    // Never replace the plugin without a verified copy of the one it replaces.
+    Result := BackupPlugin;
+    if Result <> '' then
+      Exit;
+  end;
+  if not CloseCompanion then
+    Result := 'Please exit Rocket Lab (right-click its notification area icon, then Exit) and try again.';
+end;
+
+// ---------------------------------------------------------------- reading and checking plugins.cfg
+
+// plugins.cfg is read and written as raw bytes (AnsiString), never decoded, so its encoding,
+// byte order mark, line endings, order and every unrelated line stay exactly as they were.
+
+// False for content this code will not edit: UTF-16 (byte order mark or NUL bytes).
+function TextSafe(const Data: AnsiString): Boolean;
+begin
+  Result := Pos(#0, Data) = 0;
+  if Result and (Length(Data) >= 2) then
+    if ((Ord(Data[1]) = 255) and (Ord(Data[2]) = 254)) or ((Ord(Data[1]) = 254) and (Ord(Data[2]) = 255)) then
+      Result := False;
+end;
+
+// Number of lines that load the plugin (case ignored, surrounding spaces ignored).
+function CountLoadLines(const Data: AnsiString): Integer;
+var
+  Rest: AnsiString;
+  Line: String;
+  P: Integer;
+begin
+  Result := 0;
+  Rest := Data;
+  // A UTF-8 byte order mark is not part of the first line.
+  if Length(Rest) >= 3 then
+    if (Ord(Rest[1]) = 239) and (Ord(Rest[2]) = 187) and (Ord(Rest[3]) = 191) then
+      Rest := Copy(Rest, 4, Length(Rest));
+  while Rest <> '' do
+  begin
+    P := Pos(#10, Rest);
+    if P = 0 then
+    begin
+      Line := Rest;
+      Rest := '';
+    end
+    else
+    begin
+      Line := Copy(Rest, 1, P - 1);
+      Rest := Copy(Rest, P + 1, Length(Rest));
+    end;
+    if CompareText(Trim(Line), AutoLoadLine) = 0 then
+      Result := Result + 1;
+  end;
+end;
+
+// 'LF' if the file's first line ending is a bare LF, otherwise 'CRLF' (also for a file without any).
+function EolName(const Data: AnsiString): String;
+var
+  P: Integer;
+begin
+  Result := 'CRLF';
+  P := Pos(#10, Data);
+  if P = 1 then
+    Result := 'LF'
+  else if P > 1 then
+    if Ord(Data[P - 1]) <> 13 then
+      Result := 'LF';
+end;
+
+// The exact bytes added to the end of plugins.cfg.
+function AppendedText(const R: TOwnership): AnsiString;
+var
+  Eol: AnsiString;
+begin
+  if R.Eol = 'LF' then
+    Eol := #10
+  else
+    Eol := #13#10;
+  Result := '';
+  if R.AddedEol = 1 then
+    Result := Eol;
+  Result := Result + AutoLoadLine + Eol;
+end;
+
+// True only if Data still holds exactly what this installer added: the original bytes up to
+// Offset are unchanged and the added text sits right after them. Anything else (the file was
+// edited before that point, rewritten, or the line is not where it was put) is not proof.
+function OwnsLine(const R: TOwnership; const Data: AnsiString): Boolean;
+var
+  Added: AnsiString;
+begin
+  Added := AppendedText(R);
+  Result := (R.Offset >= 0) and (R.Offset + Length(Added) <= Length(Data)) and
+            (Copy(Data, R.Offset + 1, Length(Added)) = Added) and
+            (CompareText(GetSHA256OfString(Copy(Data, 1, R.Offset)), R.PrefixSha256) = 0);
+end;
+
+// ---------------------------------------------------------------- ownership record
+
+// The value after "Key=" in the record's lines, or '' if there is none.
+function RecordValue(const Lines: TArrayOfString; const Key: String): String;
+var
+  I, P: Integer;
+begin
+  Result := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    P := Pos('=', Lines[I]);
+    if P > 1 then
+      if CompareText(Trim(Copy(Lines[I], 1, P - 1)), Key) = 0 then
+      begin
+        Result := Trim(Copy(Lines[I], P + 1, Length(Lines[I])));
+        Exit;
+      end;
+  end;
+end;
+
+// 0 = no record, 1 = a valid record (R is filled in), 2 = something is there that is not
+// recognized as a record: it is never overwritten, deleted or trusted.
+// The record is a UTF-8 text file (see WriteRecord), so a path with any Unicode characters is kept.
+function LoadRecord(var R: TOwnership): Integer;
+var
+  P: String;
+  Lines: TArrayOfString;
+begin
+  Result := 0;
+  P := RecordPath;
+  if not FileExists(P) then
+  begin
+    if FileExists(LegacyFlagPath) then
+      Result := 2;
+    Exit;
+  end;
+  Result := 2;
+  if not LoadStringsFromFile(P, Lines) then Exit;
+  if RecordValue(Lines, 'Complete') <> '1' then Exit;
+  if RecordValue(Lines, 'Format') <> '1' then Exit;
+  if RecordValue(Lines, 'Line') <> AutoLoadLine then Exit;
+  R.ConfigFile := RecordValue(Lines, 'Config');
+  if R.ConfigFile = '' then Exit;
+  R.Offset := StrToIntDef(RecordValue(Lines, 'Offset'), -1);
+  if R.Offset < 0 then Exit;
+  R.AddedEol := StrToIntDef(RecordValue(Lines, 'AddedEol'), -1);
+  if (R.AddedEol <> 0) and (R.AddedEol <> 1) then Exit;
+  R.Eol := RecordValue(Lines, 'Eol');
+  if (R.Eol <> 'CRLF') and (R.Eol <> 'LF') then Exit;
+  R.PrefixSha256 := RecordValue(Lines, 'PrefixSha256');
+  if Length(R.PrefixSha256) <> 64 then Exit;
+  if StrToIntDef(RecordValue(Lines, 'AppendedLength'), -1) <> Length(AppendedText(R)) then Exit;
+  Result := 1;
+end;
+
+// The file that makes LoadRecord answer 2, for messages.
+function UnrecognizedRecordFile: String;
+begin
+  if FileExists(RecordPath) then
+    Result := RecordPath
+  else
+    Result := LegacyFlagPath;
+end;
+
+// Written as UTF-8 with a byte order mark (SaveStringsToUTF8File; LoadStringsFromFile reads it back).
+// SaveStringToFile would turn the path into ANSI text and lose any character outside the
+// Windows code page, and the record would then no longer match the real file.
+function WriteRecord(const R: TOwnership): Boolean;
+var
+  Lines: TArrayOfString;
+begin
+  SetArrayLength(Lines, 11);
+  Lines[0] := '[' + RecordSection + ']';
+  Lines[1] := 'Format=1';
+  Lines[2] := 'Line=' + AutoLoadLine;
+  Lines[3] := 'Config=' + R.ConfigFile;
+  Lines[4] := 'Offset=' + IntToStr(R.Offset);
+  Lines[5] := 'AddedEol=' + IntToStr(R.AddedEol);
+  Lines[6] := 'Eol=' + R.Eol;
+  Lines[7] := 'AppendedLength=' + IntToStr(Length(AppendedText(R)));
+  Lines[8] := 'PrefixSha256=' + R.PrefixSha256;
+  Lines[9] := 'WrittenBy=Rocket Lab {#AppVersion}';
+  Lines[10] := 'Complete=1';
+  Result := SaveStringsToUTF8File(RecordPath, Lines, False);
+end;
+
+function SameRecord(const A, B: TOwnership): Boolean;
+begin
+  Result := (A.ConfigFile = B.ConfigFile) and (A.Offset = B.Offset) and (A.AddedEol = B.AddedEol) and
+            (A.Eol = B.Eol) and (A.PrefixSha256 = B.PrefixSha256);
+end;
+
+// Moves a record that no longer describes anything aside (never deletes it). True on success.
+function SetRecordAside: Boolean;
+var
+  Target: String;
+begin
+  Target := UniquePath(RecordPath + '.stale');
+  Result := RenameFile(RecordPath, Target);
+  if Result then
+    Log('Ownership record that no longer matches plugins.cfg was kept as ' + Target)
+  else
+    Log('Could not move aside the ownership record ' + RecordPath);
+end;
+
+// Gets the record out of the way for good. If it cannot be deleted it is renamed, so that an
+// old record can never be mistaken for a current one. False if it is still there under its name.
+function RemoveRecord: Boolean;
+var
+  Target: String;
+begin
+  Result := DeleteOwnFile(RecordPath);
+  if not Result then
+  begin
+    Target := UniquePath(RecordPath + '.released');
+    Result := RenameFile(RecordPath, Target);
+    if Result then
+      Log('The ownership record could not be deleted and was renamed to ' + Target);
+  end;
+end;
+
+// ---------------------------------------------------------------- plugins.cfg changes
+
+// Writes Original back over plugins.cfg and checks it. '' = the file is as it was before.
+// If it cannot be put back, returns a sentence for the user; the backup is then still needed.
+function PutBack(const Cfg: String; HadFile: Boolean; const Original: AnsiString; const Backup: String): String;
+var
+  Check: AnsiString;
+begin
+  Result := '';
+  if HadFile then
+  begin
+    SetLength(Check, 0);
+    if LoadStringFromFile(Cfg, Check) and (Check = Original) then
+      Exit;   // never changed
+    SetLength(Check, 0);
+    if not SaveStringToFile(Cfg, Original, False) or not LoadStringFromFile(Cfg, Check) or (Check <> Original) then
+      Result := 'plugins.cfg could not be put back automatically. Your original is saved as ' + Backup + '.';
+  end
+  else if FileExists(Cfg) then
+  begin
+    if not DeleteFile(Cfg) then
+      Result := Cfg + ' was created by this installer and could not be removed.';
+  end;
+end;
+
+// Adds the autoload line to BakkesMod's plugins.cfg and records that Rocket Lab did so.
+// Order: read and check the file, check or set aside an existing record, save a verified backup,
+// write and verify the record, append the line, verify the whole file. plugins.cfg is changed
+// only after the backup and the record are in place; any failure puts it back. If it cannot be
+// established that this is safe, nothing is changed. Returns '' when done or when the user
+// already had the line (left alone), else a message for the user.
+function AddAutoLoad: String;
+var
+  Cfg, Backup, Msg: String;
+  Orig, After, Added: AnsiString;
+  Rec, Check: TOwnership;
+  HadFile: Boolean;
+  State: Integer;
+begin
+  Result := '';
+  Cfg := ConfigPath;
+  HadFile := FileExists(Cfg);
+  SetLength(Orig, 0);
+  if HadFile then
+    if not LoadStringFromFile(Cfg, Orig) then
+    begin
+      Result := 'Could not read ' + Cfg + ', so it was not changed.';
+      Exit;
+    end;
+  if not TextSafe(Orig) then
+  begin
+    Result := Cfg + ' is not a plain text file this installer knows how to edit safely (it looks like UTF-16), so it was not changed.';
+    Exit;
+  end;
+
+  State := LoadRecord(Rec);
+  if State = 2 then
+  begin
+    Result := 'An ownership file that Rocket Lab does not recognize is in the way: ' + UnrecognizedRecordFile +
+      '. plugins.cfg was not changed. Delete or move that file only if you are sure it is not needed, then run the installer again.';
+    Exit;
+  end;
+  if State = 1 then
+  begin
+    if CompareText(Rec.ConfigFile, Cfg) <> 0 then
+    begin
+      // Rocket Lab's line may still be in a different BakkesMod folder.
+      SetLength(After, 0);
+      if FileExists(Rec.ConfigFile) and LoadStringFromFile(Rec.ConfigFile, After) and OwnsLine(Rec, After) then
+      begin
+        Result := 'Rocket Lab still has a line it added in ' + Rec.ConfigFile + ', which is not the BakkesMod folder found now. ' +
+          'plugins.cfg here was not changed. Remove that line (or uninstall Rocket Lab) first.';
+        Exit;
+      end;
+    end
+    else if OwnsLine(Rec, Orig) then
+      Exit;   // already installed and still ours
+    // The record describes a line that is no longer there: keep it, but out of the way.
+    if not SetRecordAside then
+    begin
+      Result := 'An old ownership record could not be moved aside (' + RecordPath + '), so plugins.cfg was not changed.';
+      Exit;
+    end;
+  end;
+
+  // The user already has the line: nothing to add, nothing to own.
+  if CountLoadLines(Orig) > 0 then
+    Exit;
+
+  // 1. A verified backup of the file as it is now.
+  Backup := '';
+  if HadFile then
+  begin
+    Backup := UniquePath(Cfg + '.rocketlab-backup');
+    if not CopyFile(Cfg, Backup, True) or (CompareText(GetSHA256OfFile(Backup), GetSHA256OfString(Orig)) <> 0) then
+    begin
+      Result := 'Could not save a verified copy of ' + Cfg + ' before changing it, so it was not changed.';
+      if FileExists(Backup) and not DeleteOwnFile(Backup) then
+        Result := Result + ' A partial copy remains at ' + Backup + ' and can be deleted.';
+      Exit;
+    end;
+  end
+  else if not (DirExists(ExtractFileDir(Cfg)) or ForceDirectories(ExtractFileDir(Cfg))) then
+  begin
+    Result := 'Could not create the folder for ' + Cfg + ', so it was not changed.';
+    Exit;
+  end;
+
+  // 2. The record, written and read back before the file is touched.
+  Rec.ConfigFile := Cfg;
+  Rec.Offset := Length(Orig);
+  Rec.Eol := EolName(Orig);
+  Rec.AddedEol := 0;
+  if Length(Orig) > 0 then
+    if Ord(Orig[Length(Orig)]) <> 10 then
+      Rec.AddedEol := 1;
+  Rec.PrefixSha256 := GetSHA256OfString(Orig);
+  if not WriteRecord(Rec) or (LoadRecord(Check) <> 1) or not SameRecord(Rec, Check) then
+  begin
+    Result := 'Could not write a correct ownership record to ' + RecordPath + ', so plugins.cfg was not changed.';
+    if FileExists(RecordPath) and not RemoveRecord then
+      Result := Result + ' The incomplete record could not be removed; delete ' + RecordPath + ' before installing again.';
+    if (Backup <> '') and not DeleteOwnFile(Backup) then
+      Result := Result + ' A spare copy of plugins.cfg remains at ' + Backup + ' and can be deleted.';
+    Exit;
+  end;
+
+  // 3. Append, then check the whole file: the original bytes followed by exactly the added text.
+  Added := AppendedText(Rec);
+  SetLength(After, 0);
+  if not SaveStringToFile(Cfg, Added, True) or not LoadStringFromFile(Cfg, After) or (After <> Orig + Added) then
+  begin
+    Result := 'Could not update ' + Cfg + ' correctly.';
+    Msg := PutBack(Cfg, HadFile, Orig, Backup);
+    if Msg <> '' then
+      // Not back as it was: keep the record (the line may be there) and the backup.
+      Result := Result + ' ' + Msg + ' Rocket Lab kept its record in ' + RecordPath + '.'
+    else
+    begin
+      if not RemoveRecord then
+        Result := Result + ' (A leftover ownership record, ' + RecordPath + ', should be deleted by hand.)';
+      if (Backup <> '') and not DeleteOwnFile(Backup) then
+        Result := Result + ' A spare copy of plugins.cfg remains at ' + Backup + ' and can be deleted.';
+    end;
+    Exit;
+  end;
+
+  // Done. The spare copy is no longer needed; a leftover one is harmless.
+  if (Backup <> '') and not DeleteOwnFile(Backup) then
+    Log('Could not delete the spare copy ' + Backup);
+end;
+
+// Removes the one line this installer added, using the plugins.cfg path recorded when it was
+// added (not whatever BakkesMod folder is detected now). Returns '' when done, else a message.
+// The line is removed only if it is provably the one Rocket Lab added (OwnsLine). If anything
+// is uncertain or fails, plugins.cfg is left (or put back) as it was and the record is kept.
+function RemoveAutoLoad: String;
+var
+  Rec: TOwnership;
+  Cfg, Backup, Msg: String;
+  Data, Added, NewData, Check: AnsiString;
+  State: Integer;
+begin
+  Result := '';
+  State := LoadRecord(Rec);
+  if State = 0 then
+    Exit;   // Rocket Lab never added a line
+  if State = 2 then
+  begin
+    Result := 'An ownership file that Rocket Lab does not recognize was left alone: ' + UnrecognizedRecordFile +
+      '. No line was removed from plugins.cfg.';
+    Exit;
+  end;
+
+  Cfg := Rec.ConfigFile;
+  if not FileExists(Cfg) then
+  begin
+    // Perhaps the BakkesMod folder was moved or is on a drive that is not connected: the line may
+    // still exist. Keep the record so that it can be found again.
+    Result := Cfg + ' was not found, so Rocket Lab could not check for or remove its line. If BakkesMod was moved, ' +
+      'the line may still be in the plugins.cfg of the new location.';
+    Exit;
+  end;
+  SetLength(Data, 0);
+  if not LoadStringFromFile(Cfg, Data) then
+  begin
+    Result := 'Could not read ' + Cfg + '.';
+    Exit;
+  end;
+  if not TextSafe(Data) then
+  begin
+    Result := Cfg + ' is not a plain text file this uninstaller knows how to edit safely, so it was not changed.';
+    Exit;
+  end;
+
+  if not OwnsLine(Rec, Data) then
+  begin
+    if CountLoadLines(Data) = 0 then
+    begin
+      // The line was removed by someone else; the record describes nothing.
+      if not RemoveRecord then
+        Result := 'The line is already gone from ' + Cfg + ', but the record ' + RecordPath + ' could not be deleted. Delete it yourself.';
+    end
+    else
+      Result := Cfg + ' has been changed since Rocket Lab added its line, so Rocket Lab cannot tell its line from yours ' +
+        'and left the file alone.';
+    Exit;
+  end;
+
+  Backup := UniquePath(Cfg + '.rocketlab-uninstall-backup');
+  if not CopyFile(Cfg, Backup, True) or (CompareText(GetSHA256OfFile(Backup), GetSHA256OfString(Data)) <> 0) then
+  begin
+    Result := 'Could not save a verified copy of ' + Cfg + ' before changing it. It was not changed.';
+    if FileExists(Backup) and not DeleteOwnFile(Backup) then
+      Result := Result + ' A partial copy remains at ' + Backup + ' and can be deleted.';
+    Exit;
+  end;
+
+  Added := AppendedText(Rec);
+  NewData := Copy(Data, 1, Rec.Offset) + Copy(Data, Rec.Offset + Length(Added) + 1, Length(Data));
+  SetLength(Check, 0);
+  if not SaveStringToFile(Cfg, NewData, False) or not LoadStringFromFile(Cfg, Check) or (Check <> NewData) or
+     (CountLoadLines(Check) <> CountLoadLines(Data) - 1) then
+  begin
+    Result := 'Could not update ' + Cfg + ' correctly.';
+    Msg := PutBack(Cfg, True, Data, Backup);
+    if Msg <> '' then
+      Result := Result + ' ' + Msg
+    else if not DeleteOwnFile(Backup) then
+      Log('Could not delete the spare copy ' + Backup);
+    Exit;   // the record stays
+  end;
+
+  // The line is gone: only now is the record deleted.
+  if not RemoveRecord then
+    Result := 'The line was removed, but the record ' + RecordPath + ' could not be deleted. Delete it yourself, ' +
+      'otherwise a later install could mistake a line of your own for the one Rocket Lab added.';
+  if not DeleteOwnFile(Backup) then
+    Log('Could not delete the spare copy ' + Backup);
+end;
+
+// ---------------------------------------------------------------- install and uninstall steps
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Problem: String;
+begin
+  if (CurStep = ssPostInstall) and HasBakkesMod and WizardIsTaskSelected('autoload') then
+  begin
+    Problem := AddAutoLoad;
+    if Problem <> '' then
+    begin
+      Log('Autoload setup failed: ' + Problem);
+      SuppressibleMsgBox(
+        'Rocket Lab is installed, but loading the plugin automatically could not be set up.' + #13#10#13#10 +
+        Problem + #13#10#13#10 +
+        'The plugin still works: press F6 in BakkesMod and type ' + AutoLoadLine + ' each time, ' +
+        'or run this installer again.', mbError, MB_OK, IDOK);
+    end;
+  end;
+end;
+
+function InitializeUninstall: Boolean;
+var
+  Problem: String;
+begin
+  Result := True;
+  Problem := RunningProgramsProblem('uninstall');
+  if Problem = '' then
+    if not CloseCompanion then
+      Problem := 'Please exit Rocket Lab (right-click its notification area icon, then Exit) and uninstall again.';
+  if Problem <> '' then
+  begin
+    Log('Uninstall stopped: ' + Problem);
+    SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Data, Problem: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // Uses the path recorded at install time, whether or not BakkesMod is found today.
+    Problem := RemoveAutoLoad;
+    if Problem <> '' then
+    begin
+      Log('Autoload removal failed: ' + Problem);
+      SuppressibleMsgBox(
+        'Rocket Lab could not finish removing the line it added to BakkesMod''s plugins.cfg.' + #13#10#13#10 +
+        Problem + #13#10#13#10 +
+        'Everything else is being uninstalled. To finish by hand: close Rocket League and BakkesMod, open the ' +
+        'plugins.cfg named above in Notepad and delete the one line reading "' + AutoLoadLine + '" that Rocket Lab ' +
+        'added (the last such line, near the end of the file, unless you added others). Rocket Lab kept its record in ' +
+        RecordPath + '; delete that file when you are done. Any copy of plugins.cfg made before the attempt sits next to it ' +
+        'with a name starting plugins.cfg.rocketlab-.', mbError, MB_OK, IDOK);
+    end;
+  end;
+  if CurUninstallStep = usPostUninstall then
+  begin
+    Data := ExpandConstant('{localappdata}\RocketLab');
+    // The default, also for silent uninstalls, is to keep the data.
+    if DirExists(Data) and (SuppressibleMsgBox(
+         'Also delete your Rocket Lab history, settings, backups and logs?' + #13#10#13#10 + Data,
+         mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
+    begin
+      if not DelTree(Data, True, True, True) or DirExists(Data) then
+      begin
+        Log('Could not delete all of ' + Data);
+        SuppressibleMsgBox(
+          'Some of your Rocket Lab data could not be deleted and is still in:' + #13#10#13#10 + Data + #13#10#13#10 +
+          'A program may be using it. Close it and delete that folder yourself if you want it gone.',
+          mbError, MB_OK, IDOK);
+      end;
+    end;
+  end;
+end;
+
+===== FILE: Scripts\Build\publish_installer.ps1 =====
+# Creates the file players download: dist\installer\RocketLab-Setup.exe
+# Needs (build machine only): .NET 10 SDK, CMake, Visual Studio 2026 C++ tools,
+# BakkesMod SDK, and Inno Setup 7.0.0 or newer (6.x cannot compile RocketLab.iss: it uses
+# Pascal Script types that only exist in 7). The compiler's version is checked here, and
+# RocketLab.iss checks it again itself, so an older compiler found on PATH is never used.
+# Native dependency scan: needs dumpbin.exe from the Visual Studio C++ tools. It is found
+# automatically (PATH, vswhere, the usual Visual Studio folders). If that fails, pass
+# -DumpbinPath <full path to dumpbin.exe> or set ROCKETLAB_DUMPBIN. A failed or impossible
+# scan stops the build. -SkipNativeDependencyCheck is for developers only: the build is then
+# labelled NOT VERIFIED and must not be given to anyone.
+# Optional signing: set ROCKETLAB_SIGN_COMMAND to a signtool command line that uses
+# $f for the file, for example one that selects a certificate from your store.
+# Never put keys or passwords in the project.
+param(
+    [switch]$SkipTests,
+    [string]$InnoCompiler,
+    [string]$DumpbinPath,
+    [switch]$SkipNativeDependencyCheck,
+    [switch]$ParserSelfTest
+)
+$ErrorActionPreference = 'Stop'
+
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$version = (Get-Content (Join-Path $root 'VERSION') -TotalCount 1).Trim()
+$dist = Join-Path $root 'dist'
+$publish = Join-Path $dist 'publish'
+$installerDir = Join-Path $dist 'installer'
+$pluginDll = Join-Path $root 'BakkesModPlugin\build\vs2026\Release\RocketLab.dll'
+
+function Assert-Success($title) {
+    if ($LASTEXITCODE -ne 0) { throw "FAILED at: $title" }
+}
+
+# ---- dumpbin /imports output parser, with a built-in check --------------------------------
+# dumpbin /imports lists statically linked DLLs under "Section contains the following imports:"
+# and delay-loaded ones under "Section contains the following delay load imports:". Each DLL
+# name is on a line of its own; the functions imported from it are on lines with other text.
+# Returns the DLL names of each kind. Other sections (bound imports, Summary) are ignored.
+function Read-DumpbinImports([string[]]$Lines) {
+    $static = New-Object System.Collections.Generic.List[string]
+    $delay = New-Object System.Collections.Generic.List[string]
+    $mode = $null
+    foreach ($line in $Lines) {
+        $text = $line.Trim()
+        if ($text -match '^Section contains the following (delay load )?imports') {
+            if ($Matches[1]) { $mode = 'delay' } else { $mode = 'static' }
+            continue
+        }
+        if ($text -match '^Section contains the following ' -or $text -match '^Summary') { $mode = $null; continue }
+        if ($mode -and $text -match '^[\w\.\-\+]+\.dll$') {
+            if ($mode -eq 'delay') { $delay.Add($text) } else { $static.Add($text) }
+        }
+    }
+    return [pscustomobject]@{ Static = @($static); Delay = @($delay) }
+}
+
+# Checks the parser against a built-in sample of the format (both kinds of import, ordinals,
+# function lines, a bound-import section and a Summary). The sample is written from the
+# documented format, not captured from a real dumpbin, so it proves the parser's logic only;
+# the first real build shows whether real output parses (the report lists what was found).
+function Test-ImportParser {
+    $sample = @(
+        'Dump of file RocketLab.dll', '', 'File Type: DLL', '',
+        '  Section contains the following imports:', '',
+        '    KERNEL32.dll',
+        '             180029000 Import Address Table',
+        '             180032A28 Import Name Table',
+        '                     0 time date stamp',
+        '                     0 Index of first forwarder reference', '',
+        '                  1A5 GetStartupInfoW',
+        '                   2F WaitNamedPipeW',
+        '                 Ordinal 17', '',
+        '    VCRUNTIME140.dll',
+        '             180029100 Import Address Table', '',
+        '                   21 memcpy', '',
+        '    api-ms-win-crt-runtime-l1-1-0.dll',
+        '                   1B _initterm', '',
+        '  Section contains the following bound imports:', '',
+        '    GDI32.dll bound to GDI32.dll', '',
+        '  Section contains the following delay load imports:', '',
+        '    ADVAPI32.dll',
+        '             180039000 Characteristics',
+        '             180039008 Address of HMODULE',
+        '                   88 RegOpenKeyExW', '',
+        '    shell32.dll',
+        '                   41 SHGetKnownFolderPath', '',
+        '  Summary', '',
+        '        1000 .data',
+        '        2000 .rdata')
+    $r = Read-DumpbinImports $sample
+    $wantStatic = @('KERNEL32.dll', 'VCRUNTIME140.dll', 'api-ms-win-crt-runtime-l1-1-0.dll')
+    $wantDelay = @('ADVAPI32.dll', 'shell32.dll')
+    if (($r.Static -join '|') -ne ($wantStatic -join '|') -or ($r.Delay -join '|') -ne ($wantDelay -join '|')) {
+        throw "Internal check of the dumpbin parser FAILED. Static: [$($r.Static -join ', ')] expected [$($wantStatic -join ', ')]. Delay-load: [$($r.Delay -join ', ')] expected [$($wantDelay -join ', ')]."
+    }
+    $empty = Read-DumpbinImports @('Dump of file x.dll', 'File Type: DLL', '  Summary')
+    if ($empty.Static.Count -ne 0 -or $empty.Delay.Count -ne 0) { throw 'Internal check of the dumpbin parser FAILED: found imports in text that has none.' }
+}
+
+Test-ImportParser
+if ($ParserSelfTest) {
+    Write-Host 'PARSER SELF-TEST PASSED: static and delay-load imports are both read correctly from the built-in sample.'
+    Write-Host '(The sample follows the documented format; it is not real dumpbin output.)'
+    return
+}
+
+# ---- Inno Setup: version 7.0.0 or newer ----------------------------------------------------
+$minInno = [version]'7.0.0'
+
+# The version the compiler reports about itself, or $null if it cannot be read.
+function Get-InnoVersion([string]$Iscc) {
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $out = (@(& $Iscc '/?' 2>&1 | ForEach-Object { "$_" })) -join "`n" } catch { $out = '' } finally { $ErrorActionPreference = $saved }
+    $m = [regex]::Match($out, 'Compiler engine version:\s*Inno Setup\s+(\d+)\.(\d+)(?:\.(\d+))?')
+    if (-not $m.Success) {
+        try { $m = [regex]::Match((Get-Item -LiteralPath $Iscc).VersionInfo.ProductVersion, '^(\d+)\.(\d+)(?:\.(\d+))?') } catch { return $null }
+    }
+    if (-not $m.Success) { return $null }
+    $patch = 0
+    if ($m.Groups[3].Success) { $patch = [int]$m.Groups[3].Value }
+    return [version]::new([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, $patch)
+}
+
+# Chooses the compiler before spending time on the build. Every candidate is asked for its
+# version; one older than 7.0.0 is never used, however it was found (a 6.x on PATH included).
+# If a version cannot be read, the compiler may still be used, with a warning: RocketLab.iss
+# refuses to compile on anything older than 7.0.0 by itself.
+$candidates = @()
+if ($InnoCompiler) {
+    if (-not (Test-Path -LiteralPath $InnoCompiler -PathType Leaf)) { throw "-InnoCompiler is not a file: $InnoCompiler" }
+    $candidates = @($InnoCompiler)
+} else {
+    $candidates += @(Get-Command iscc -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:LOCALAPPDATA 'Programs'))) {
+        if (-not $base) { continue }
+        foreach ($major in 7, 6) { $candidates += (Join-Path $base "Inno Setup $major\ISCC.exe") }
+    }
+}
+$checked = @($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique |
+    ForEach-Object { [pscustomobject]@{ Path = $_; Version = (Get-InnoVersion $_) } })
+$good = @($checked | Where-Object { $_.Version -and $_.Version -ge $minInno } | Sort-Object Version -Descending)
+$unknown = @($checked | Where-Object { -not $_.Version })
+$tooOld = @($checked | Where-Object { $_.Version -and $_.Version -lt $minInno })
+if ($good.Count -gt 0) {
+    $InnoCompiler = $good[0].Path
+    Write-Host "Inno Setup compiler: $InnoCompiler (version $($good[0].Version))"
+} elseif ($unknown.Count -gt 0) {
+    $InnoCompiler = $unknown[0].Path
+    Write-Host "WARNING: could not read the version of $InnoCompiler. RocketLab.iss will refuse to compile if it is older than 7.0.0." -ForegroundColor Yellow
+} elseif ($tooOld.Count -gt 0) {
+    $list = ($tooOld | ForEach-Object { "$($_.Path) (version $($_.Version))" }) -join "`n  "
+    throw "Rocket Lab's installer needs Inno Setup 7.0.0 or newer. Found only an older one:`n  $list`nInstall Inno Setup 7 from https://jrsoftware.org/isdl.php (it installs next to 6, so keep 6 if you need it), then run this script again, or pass -InnoCompiler <path to the Inno Setup 7 ISCC.exe>."
+} else {
+    throw 'Inno Setup was not found. Install Inno Setup 7.0.0 or newer from https://jrsoftware.org/isdl.php or pass -InnoCompiler <path to ISCC.exe>.'
+}
+
+if ($SkipTests) {
+    Write-Host 'WARNING: tests skipped. Do not distribute this installer.'
+    & (Join-Path $PSScriptRoot 'build_plugin.ps1'); Assert-Success 'plugin build'
+} else {
+    $powershell = (Get-Process -Id $PID).Path
+    & $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build_all.ps1')
+    Assert-Success 'build and test'
+}
+if (-not (Test-Path $pluginDll)) { throw "Plugin DLL missing: $pluginDll" }
+
+if (Test-Path $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $publish, $installerDir | Out-Null
+
+Write-Host '== Publish: self-contained win-x64'
+Push-Location (Join-Path $root 'WindowsCompanion')
+try {
+    # Self-contained: players need no .NET install. A folder rather than a single
+    # file: the installer is already one download, and nothing is unpacked at start.
+    # Trimming is not used; WPF does not support it.
+    & dotnet publish 'src\RocketLab.App\RocketLab.App.csproj' -c Release -r win-x64 --self-contained true `
+        -p:PublishSingleFile=false -p:DebugType=none -p:DebugSymbols=false -o $publish --nologo
+    Assert-Success 'dotnet publish'
+} finally {
+    Pop-Location
+}
+Get-ChildItem $publish -Filter *.pdb -Recurse | Remove-Item -Force
+foreach ($required in 'RocketLab.exe', 'e_sqlite3.dll', 'coreclr.dll', 'PresentationFramework.dll') {
+    if (-not (Test-Path (Join-Path $publish $required))) { throw "Publish output is missing $required" }
+}
+
+Write-Host '== Third-party notices'
+$notices = Join-Path $publish 'THIRD-PARTY-NOTICES.txt'
+$parts = @(Get-Content -Raw (Join-Path $root 'Installer\licenses\NOTICES-header.txt'))
+$dotnetRoot = Split-Path (Get-Command dotnet).Source
+foreach ($file in 'LICENSE.txt', 'ThirdPartyNotices.txt') {
+    $path = Join-Path $dotnetRoot $file
+    if (-not (Test-Path $path)) { throw "Missing .NET notice file: $path" }
+    $parts += "`r`n===== .NET: $file =====`r`n" + (Get-Content -Raw $path)
+}
+foreach ($file in 'MIT-boxcars.txt', 'Apache-2.0.txt') {
+    $parts += "`r`n===== $file =====`r`n" + (Get-Content -Raw (Join-Path $root "Installer\licenses\$file"))
+}
+Set-Content -Path $notices -Value $parts -Encoding UTF8
+
+Write-Host '== Native dependency check'
+$report = Join-Path $dist 'native_dependencies.txt'
+$nativeStatus = 'VERIFIED'
+
+# Finds dumpbin.exe. Returns @{ Path; Source }, or $null if it cannot be found.
+function Find-Dumpbin([string]$Explicit) {
+    if ($Explicit) {
+        if (-not (Test-Path -LiteralPath $Explicit -PathType Leaf)) { throw "-DumpbinPath is not a file: $Explicit" }
+        return @{ Path = (Resolve-Path -LiteralPath $Explicit).Path; Source = '-DumpbinPath' }
+    }
+    if ($env:ROCKETLAB_DUMPBIN) {
+        if (-not (Test-Path -LiteralPath $env:ROCKETLAB_DUMPBIN -PathType Leaf)) {
+            throw "ROCKETLAB_DUMPBIN is not a file: $($env:ROCKETLAB_DUMPBIN)"
+        }
+        return @{ Path = (Resolve-Path -LiteralPath $env:ROCKETLAB_DUMPBIN).Path; Source = 'ROCKETLAB_DUMPBIN' }
+    }
+    $onPath = Get-Command dumpbin.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) { return @{ Path = $onPath.Source; Source = 'PATH (Developer PowerShell)' } }
+
+    $programFiles = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+    $found = @()
+    # 1. vswhere, from either Program Files folder or from PATH.
+    $vswheres = @($programFiles | ForEach-Object { Join-Path $_ 'Microsoft Visual Studio\Installer\vswhere.exe' })
+    $vswheres += @(Get-Command vswhere.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    foreach ($vswhere in ($vswheres | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)) {
+        $found += @(& $vswhere -all -prerelease -products '*' -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' 2>$null)
+    }
+    # 2. The usual install folders, in case vswhere is missing or reports nothing.
+    foreach ($base in $programFiles) {
+        $pattern = Join-Path $base 'Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe'
+        $found += @(Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    }
+    # Newest MSVC toolset first.
+    $best = $found | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique |
+        Sort-Object -Descending -Property @{ Expression = {
+            try { [version](Split-Path -Leaf (Split-Path (Split-Path (Split-Path (Split-Path $_))))) } catch { [version]'0.0' }
+        } } | Select-Object -First 1
+    if ($best) { return @{ Path = $best; Source = 'Visual Studio installation' } }
+    return $null
+}
+
+# Runs dumpbin /imports on one file and returns the DLL names it imports (static and
+# delay-load). Stops with an error if the file is missing, dumpbin fails, or nothing is read.
+function Get-Dependents([string]$Dumpbin, [string]$File) {
+    if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { throw "Cannot scan, the file does not exist: $File" }
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'   # dumpbin output on stderr must not abort the script
+    # /imports lists both statically linked and delay-loaded DLLs (Microsoft's documentation);
+    # /dependents is not documented to include the delay-loaded ones.
+    try { $output = @(& $Dumpbin /nologo /imports $File 2>&1 | ForEach-Object { "$_" }) } finally { $ErrorActionPreference = $saved }
+    $code = $LASTEXITCODE
+    if ($code -ne 0) { throw "dumpbin failed with exit code $code on $File`n$($output -join "`n")" }
+    $imports = Read-DumpbinImports $output
+    if ($imports.Static.Count + $imports.Delay.Count -eq 0) {
+        throw "dumpbin printed no import list for $File (the output format may differ from what this script reads)`n$($output -join "`n")"
+    }
+    return $imports
+}
+
+if ($SkipNativeDependencyCheck) {
+    $nativeStatus = 'NOT VERIFIED'
+    Set-Content -Path $report -Encoding ASCII -Value @(
+        'NATIVE DEPENDENCIES NOT VERIFIED',
+        'The scan was skipped with -SkipNativeDependencyCheck (developer option).',
+        'This build must not be given to anyone. Build again without that switch.')
+    Write-Host 'WARNING: native dependency scan SKIPPED. This build is NOT VERIFIED and must not be distributed.' -ForegroundColor Yellow
+} else {
+    try {
+        $dumpbin = Find-Dumpbin $DumpbinPath
+        if (-not $dumpbin) {
+            throw ('dumpbin.exe was not found.' + "`n" +
+                'Fix: in the Visual Studio Installer choose Modify and tick "Desktop development with C++", then run this script again.' + "`n" +
+                'Or give the path yourself: -DumpbinPath "C:\...\VC\Tools\MSVC\<version>\bin\Hostx64\x64\dumpbin.exe" (search for dumpbin.exe under Program Files\Microsoft Visual Studio).' + "`n" +
+                'Developers only: -SkipNativeDependencyCheck builds an installer that is labelled NOT VERIFIED.')
+        }
+        $natives = @((Join-Path $publish 'e_sqlite3.dll'), (Join-Path $publish 'RocketLab.exe'), $pluginDll)
+        $cor3 = @(Get-ChildItem -LiteralPath $publish -Filter '*_cor3.dll' -Recurse -File | Sort-Object FullName | ForEach-Object { $_.FullName })
+        $natives += $cor3
+        $lines = @('Native dependency report',
+                   "Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
+                   "Version: $version",
+                   "dumpbin: $($dumpbin.Path)  (found via $($dumpbin.Source))",
+                   '',
+                   'COVERAGE (what this report does and does not show):',
+                   '  Scanned: RocketLab.exe, e_sqlite3.dll, the plugin RocketLab.dll, and every *_cor3.dll found anywhere under the published folder (subfolders included).',
+                   '  Method: dumpbin /imports. It lists the DLLs each of those files imports directly, both statically linked and delay-loaded, and they are reported separately below.',
+                   '  Parser: built-in self-test PASSED before this scan (a sample of both kinds, written from the documented format; not real dumpbin output).',
+                   '  Rule: an import of a C++ runtime DLL (vcruntime, msvcp, concrt, vcomp) must be present in the published folder.',
+                   '  NOT checked: bound imports, other DLLs in the published folder (coreclr.dll, clrjit.dll, hostfxr.dll and so on), the dependencies of the imported DLLs, managed .NET assemblies,',
+                   '  and whether Windows system DLLs exist on every Windows version. A pass here is not proof that the app starts on a clean PC; that needs the clean-machine test.',
+                   '')
+        if ($cor3.Count -eq 0) { $lines += 'WARNING: no *_cor3.dll native WPF libraries were found in the published app.'; $lines += '' }
+        $problems = @()
+        foreach ($file in $natives) {
+            $imports = Get-Dependents $dumpbin.Path $file
+            $shown = if ($file.StartsWith($publish, [StringComparison]::OrdinalIgnoreCase)) { $file.Substring($publish.Length).TrimStart('\') } else { $file }
+            $lines += "${shown}:"
+            $lines += "    static:     $(if ($imports.Static.Count) { $imports.Static -join ', ' } else { '(none)' })"
+            $lines += "    delay-load: $(if ($imports.Delay.Count) { $imports.Delay -join ', ' } else { '(none)' })"
+            foreach ($import in @($imports.Static) + @($imports.Delay)) {
+                # C++ runtime DLLs are not part of Windows. Each one imported must be shipped.
+                if ($import -match '^(vcruntime|msvcp|concrt|vcomp)' -and -not (Test-Path -LiteralPath (Join-Path $publish $import))) {
+                    $problems += "$shown needs $import, which is not shipped"
+                }
+            }
+        }
+        $lines += ''
+        $lines += "Files scanned: $($natives.Count) (of which $($cor3.Count) *_cor3.dll)"
+        if ($problems.Count -gt 0) {
+            $lines += 'RESULT: FAIL'
+            $lines += $problems
+            Set-Content -Path $report -Encoding ASCII -Value $lines
+            $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
+            throw 'The installer would not work on a clean PC (see dist\native_dependencies.txt). Send me that file.'
+        }
+        $lines += 'RESULT: PASS (within the coverage stated above)'
+        Set-Content -Path $report -Encoding ASCII -Value $lines
+        Get-Content $report | Out-Host
+    } catch {
+        if (-not (Test-Path -LiteralPath $report)) {
+            Set-Content -Path $report -Encoding ASCII -Value @('Native dependency report', 'RESULT: SCAN FAILED', "$($_.Exception.Message)")
+        }
+        Write-Host ''
+        Write-Host "NATIVE DEPENDENCY SCAN FAILED: $($_.Exception.Message)" -ForegroundColor Red
+        throw 'Native dependency scan failed, so no installer was built. See the message above and dist\native_dependencies.txt.'
+    }
+}
+
+Write-Host '== Installer'
+$arguments = @("/DAppVersion=$version", "/DPublishDir=$publish", "/DPluginDll=$pluginDll", "/DOutputDir=$installerDir")
+if ($env:ROCKETLAB_SIGN_COMMAND) {
+    $arguments += @('/DSign', "/Srocketlabsign=$env:ROCKETLAB_SIGN_COMMAND")
+}
+$arguments += (Join-Path $root 'Installer\RocketLab.iss')
+& $InnoCompiler @arguments
+Assert-Success 'Inno Setup'
+
+$setup = Join-Path $installerDir 'RocketLab-Setup.exe'
+# dist was emptied above, so a file here was made by this compile. Never report success without it.
+if (-not (Test-Path -LiteralPath $setup)) { throw "Inno Setup reported success but did not create $setup" }
+if ((Get-Item -LiteralPath $setup).Length -lt 1MB) { throw "The installer is unexpectedly small: $setup" }
+$hash = (Get-FileHash $setup -Algorithm SHA256).Hash
+Set-Content -Path "$setup.sha256" -Value "$hash  RocketLab-Setup.exe"
+Write-Host ''
+if ($nativeStatus -eq 'VERIFIED') {
+    Write-Host "SUCCESS: $setup (version $version)"
+    Write-Host 'Native dependencies: scanned and clean within the coverage stated in dist\native_dependencies.txt'
+} else {
+    # Kept apart from the compile above: the installer is built the same way either way, and
+    # only this status says how far it can be trusted.
+    Set-Content -Path (Join-Path $installerDir 'NATIVE-DEPENDENCIES-UNVERIFIED.txt') -Encoding ASCII `
+        -Value 'This installer was built with -SkipNativeDependencyCheck. Its native dependencies were NOT verified. Do not distribute it.'
+    Write-Host "BUILT BUT NOT VERIFIED: $setup (version $version)" -ForegroundColor Yellow
+    Write-Host 'Native dependencies: NOT VERIFIED (scan skipped). Do not distribute this installer.' -ForegroundColor Yellow
+}
+Write-Host "SHA-256: $hash"
+if (-not $env:ROCKETLAB_SIGN_COMMAND) {
+    Write-Host 'This installer is NOT code signed. Windows SmartScreen will warn players.'
+}
+
+===== FILE: Documentation\Installation\PHASE3-VERIFY.md =====
+# Phase 3 testing (one procedure, in order)
+
+**Already completed on Windows (reported by the project owner):** the Phase 3 build,
+automated tests, companion tests, integration tests, stability checks and resource
+measurements (parts 1 to 4 below).
+
+**Not yet verified:** the installer. It has not been compiled with Inno Setup or run on Windows
+since it was last revised (this revision is a full audit: ownership record, configuration
+backups, process checks, plugin backup, uninstall, x64 only). Parts 5 and 6 are still pending;
+expect that the installer may report errors on its first build.
+
+If any step fails, stop, run the diagnostics command at the end and send the zip.
+
+Open PowerShell in the project folder (for example `C:\Dev\RocketLab`).
+Close Rocket League and BakkesMod for parts 1 and 2.
+
+## 0. Keep a way back
+Copy whatever project folder you use now (whatever version it is) somewhere else before
+unzipping over it. If `%APPDATA%\bakkesmod\bakkesmod\plugins\RocketLab.dll` exists, copy it too, and
+copy `%APPDATA%\bakkesmod\bakkesmod\cfg\plugins.cfg`.
+
+## 1. Build and automated tests (no game needed)
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\Scripts\Build\build_all.ps1
+```
+Pass: ends with `SUCCESS: everything built and all tests passed.`
+This covers: plugin build; plugin tests `core`, `link`, `no_allocations`; companion build;
+database, settings, log, replay and protocol tests; the pipe server; and the plugin's real
+pipe code talking to the companion (including events saved while the companion was closed).
+
+## 2. Companion by itself (no game needed)
+```powershell
+$exe = ".\WindowsCompanion\src\RocketLab.App\bin\Release\net10.0-windows\RocketLab.exe"
+Start-Process $exe
+```
+| # | Do | Expect |
+|---|---|---|
+| 2.1 | Look at Status | "Waiting for the plugin"; checks match reality |
+| 2.2 | Open every page | No error boxes; text readable on the dark background (look at lists, scroll bars, buttons) |
+| 2.3 | Close the window | Icon stays in the notification area, hint shown once |
+| 2.4 | Double click the icon; start the exe again | Window returns; no second copy in Task Manager |
+| 2.5 | Settings: switch each box, restart the app | Choices kept |
+| 2.6 | "Start with Windows" on, sign out and in; then off | Starts in the notification area only when on |
+| 2.7 | Replays: Import replay folder, then again | Imported, then "already imported". **Compare two matches with the in-game scoreboard** |
+| 2.8 | Settings: Back up database | A file appears under `%LOCALAPPDATA%\RocketLab\backups` |
+| 2.9 | Tray menu > Exit | Process gone |
+
+## 3. With the game (offline Free Play, no anti-cheat)
+```powershell
+.\Scripts\Install\install_plugin.ps1   # development PC only; players use the installer
+```
+Start the companion, BakkesMod and Rocket League. In the F6 console:
+```
+plugin load rocketlab
+rocketlab_version
+rocketlab_link
+rocketlab_status
+rocketlab_scenario center
+rocketlab_repeat
+rocketlab_trace_start link_test
+rocketlab_trace_stop
+rocketlab_link
+rocketlab_perf phase3
+```
+| # | Expect |
+|---|---|
+| 3.1 | Version 0.4.0; `companion link: connected`; companion shows "Plugin connected" |
+| 3.2 | History shows 2 "Scenario placed" and 1 "Trace completed"; last `rocketlab_link` says 0 waiting |
+| 3.3 | Exit the companion, run `rocketlab_repeat` twice and `rocketlab_link` (2 waiting), start the companion: both appear within 30 s, once each |
+| 3.4 | Exit the game with the companion running | Status returns to waiting; game closes normally |
+| 3.5 | `rocketlab_companion 0`, `1`; `plugin unload rocketlab`; `plugin load rocketlab` | No freeze or crash |
+| 3.6 | Earlier features: overlay on and off, all five scenarios, refusal in the main menu | As in 0.3.1 |
+| 3.7 | Exit the game while `plugin` is loaded and companion closed | Game closes without delay |
+
+## 4. Resource use (measure; no targets are claimed)
+Companion started, window closed to the notification area:
+```powershell
+.\Scripts\Development\measure_companion.ps1 -Label tray_idle -Seconds 120
+```
+Repeat with `-Label window_status` (window open on Status) and `-Label connected` (game running).
+For the game itself follow `Documentation/Performance/PERFORMANCE.md`, with
+`rocketlab_companion 0` and `1` as the two cases.
+
+## 5. Installer on your PC
+Needs **Inno Setup 7.0.0 or newer** (6.x cannot compile `RocketLab.iss`; install 7 next to 6 if you keep both). Parts 1 to 4 passed on your PC and do not need repeating for installer-only
+changes. Close the companion, Rocket League and BakkesMod for all of part 5 unless a test says
+otherwise. Run these once per PowerShell window; every test below uses them:
+```powershell
+$bm   = "$env:APPDATA\bakkesmod\bakkesmod"
+$cfg  = "$bm\cfg\plugins.cfg"
+$dll  = "$bm\plugins\RocketLab.dll"
+$bak  = "$env:LOCALAPPDATA\RocketLab\plugin-backups"
+$app  = "$env:LOCALAPPDATA\Programs\RocketLab"
+$rec  = "$app\autoload-ownership.ini"
+$load = '^\s*plugin load rocketlab\s*$'
+function Lines  { (Select-String -Path $cfg -Pattern $load -ErrorAction SilentlyContinue | Measure-Object).Count }
+function Hash   { (Get-FileHash $args[0]).Hash }
+function Spares { Get-ChildItem "$bm\cfg" -Filter 'plugins.cfg.rocketlab-*' -ErrorAction SilentlyContinue }
+function SetupLog { Get-ChildItem $env:TEMP -Filter 'Setup Log*.txt' | Sort-Object LastWriteTime | Select-Object -Last 1 }
+```
+If your BakkesMod is not under `%APPDATA%\bakkesmod\bakkesmod`, set `$bm` to its real folder
+(the one that contains `plugins` and `cfg`).
+
+### 5.0 Build checks (do these before any other part-5 test)
+The build script scans the native programs for missing C++ runtime files with `dumpbin.exe`
+(part of Visual Studio's C++ tools). It looks for it by itself; if it cannot find it, the build
+**stops** instead of carrying on. Use a normal PowerShell window; nothing else needs to be closed.
+| # | Do | Expect |
+|---|---|---|
+| B.0 | **Compiler version.** Run `.\Scripts\Build\publish_installer.ps1 -ParserSelfTest` first, then a normal build (B.4) and read the line `Inno Setup compiler: <path> (version x.y.z)`. If you also have Inno Setup 6 installed, run `.\Scripts\Build\publish_installer.ps1 -SkipTests -InnoCompiler "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"` (adjust the path) | The compiler used is 7.0.0 or newer, even if a 6.x is first on PATH. With the 6.x path forced, the script stops at once (before any build) saying Rocket Lab's installer needs Inno Setup 7.0.0 or newer. If you have Inno Setup 6, also try `& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" Installer\RocketLab.iss`: it must stop with the same "needs Inno Setup 7.0.0 or newer" error. If the script says it **could not read the version**, send me that line (the compile-time check in `RocketLab.iss` still protects the build) |
+| B.1 | **Failed scan: bad path.** `.\Scripts\Build\publish_installer.ps1 -SkipTests -DumpbinPath "$env:TEMP\nope.exe"` | Stops with `NATIVE DEPENDENCY SCAN FAILED` and `-DumpbinPath is not a file`; **no** `dist\installer\RocketLab-Setup.exe`; `dist\native_dependencies.txt` says `RESULT: SCAN FAILED` |
+| B.2 | **Failed scan: dumpbin gives an error.** Same command with `-DumpbinPath "$env:SystemRoot\System32\where.exe"` (a real program that is not dumpbin) | Stops with the same failure message (about an exit code or "printed no dependency list"); no installer; report says `SCAN FAILED` |
+| B.3 | **Scan skipped (developer option).** `.\Scripts\Build\publish_installer.ps1 -SkipTests -SkipNativeDependencyCheck` | Ends with `BUILT BUT NOT VERIFIED` (not `SUCCESS`) in yellow; `dist\installer\NATIVE-DEPENDENCIES-UNVERIFIED.txt` exists; `dist\native_dependencies.txt` starts `NATIVE DEPENDENCIES NOT VERIFIED`. **Do not install this build for any other test** |
+| B.4 | **Real build (leave `VERSION` at `0.4.0`).** `.\Scripts\Build\publish_installer.ps1` | Ends with `SUCCESS:` and a `Native dependencies:` line saying the scan was clean within the stated coverage. `dist\installer\RocketLab-Setup.exe` exists and is not empty; the `NATIVE-DEPENDENCIES-UNVERIFIED.txt` file from B.3 is gone; `dist\native_dependencies.txt` exists, names the `dumpbin` it used and how it was found, has a COVERAGE section (what was scanned and what was not), an entry for each of `e_sqlite3.dll`, `RocketLab.exe`, `RocketLab.dll` and every `*_cor3.dll` (also in subfolders) with a `static:` line and a `delay-load:` line, and ends with `RESULT: PASS (within the coverage stated above)`. A pass means only that no C++ runtime DLL is missing from the files listed; it is not proof the app starts on a clean PC |
+| B.6 | **Parser check.** `.\Scripts\Build\publish_installer.ps1 -ParserSelfTest` | Prints `PARSER SELF-TEST PASSED` and stops without building. The built-in sample has both kinds of import and is written from the documented format, so it tests the logic, not real dumpbin output (B.7 does that) |
+| B.7 | **Real output matches.** Take the dumpbin path from the report (`$d = ((Get-Content dist\native_dependencies.txt \| Where-Object { $_ -like 'dumpbin:*' }) -replace '^dumpbin: ','' -replace '\s+\(found via.*$','')`), then `& $d /imports dist\publish\e_sqlite3.dll \| Select-String 'Section contains\|^\s{4}\S+\.dll$'` | Every DLL name printed under the headings "imports" and "delay load imports" appears on the `static:` and `delay-load:` lines of `e_sqlite3.dll` in the report, and nothing else does. If a section heading is worded differently, or a list is empty that should not be, send me the output: the real format needs a parser fix (nothing was silently skipped: the build would have stopped if no import list at all was read) |
+| B.8 | If B.4 says `dumpbin.exe was not found` | Follow the message: in the Visual Studio Installer choose Modify and tick "Desktop development with C++", or find the file (`Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Select-Object -First 3 FullName`) and pass it with `-DumpbinPath`. Send me the message |
+
+Any compiler error in B.4 means the installer script needs fixing: stop and send the diagnostics
+(end of this file) with the full compiler output. Then start the installer you built in B.4:
+```powershell
+Start-Process .\dist\installer\RocketLab-Setup.exe -Wait
+```
+
+**Clean state** means: Rocket Lab uninstalled (Windows Settings > Apps); `$cfg` has no
+`plugin load rocketlab` line (your other lines may stay); `$app` does not exist (delete it if
+only leftovers remain); no `plugins.cfg.rocketlab-*` files next to `$cfg` and no
+`autoload-ownership.ini*` or `autoload-added.flag` files anywhere under `$app`.
+Every test group names its starting state and ends with how to return to it. If a test fails,
+stop, do not continue to the next group, and send the diagnostics.
+Tests 5.30 to 5.32 and H.1 cover the plugin-not-locked case; 5.4, 5.5, H.3 and H.5 cover the in-use cases.
+
+Before the first test, copy `$cfg` to a safe place (`Copy-Item $cfg "$env:USERPROFILE\Desktop\plugins.cfg.mine"`).
+Some tests edit it; copy it back at the end if it looks wrong.
+
+### 5A. Basic install, upgrade, uninstall (start: clean state)
+| # | Do | Expect |
+|---|---|---|
+| 5.1 | Install with the autoload box ticked | Starts; plugin in BakkesMod's `plugins`; `Lines` gives 1; your other lines unchanged; `$rec` exists and `Get-Content $rec` shows `Config=` with your `$cfg` path |
+| 5.2 | Start BakkesMod and the game, type nothing | Plugin loads by itself and connects. **This autoload line is unconfirmed; report the result.** Close both again |
+| 5.3 | Start the companion, run the installer again | It closes the companion (this proves `--quit` and the mutex name) and upgrades; history kept; `Lines` still 1 |
+| 5.4 | Start Rocket League, run the installer | Refuses with "Please close Rocket League"; nothing changed. Then (game still running) rename `$bm` to `$bm.moved`, run the installer again: it must **still refuse**, even though BakkesMod's folder cannot be found. Rename the folder back, close the game |
+| 5.5 | Start BakkesMod alone (not the game), run the installer | Refuses with "Please close BakkesMod"; nothing changed. Close it |
+| 5.6 | Uninstall, answer No to deleting data | Program and plugin gone; `Lines` is 0; `$rec` gone; `%LOCALAPPDATA%\RocketLab` kept |
+| 5.7 | Install again, uninstall, answer Yes | `%LOCALAPPDATA%\RocketLab` gone; nothing else touched |
+| 5.8 | Set `VERSION` to `0.4.1`, run `publish_installer.ps1`, install it. Then run the older `0.4.0` installer (keep a copy of it before this step) | Upgrade works; the older installer warns about a downgrade. Uninstall to return to a clean state. **Then set `VERSION` back to `0.4.0`** and run `publish_installer.ps1` again, so the rest of part 5 uses the release candidate |
+
+### 5B. Autoload ownership and the configuration file
+**5B-1: a line you already had (start: clean state)**
+| # | Do | Expect |
+|---|---|---|
+| 5.9 | Add `plugin load rocketlab` and a few other lines to `$cfg`. Note `Hash $cfg`. Install with the box ticked | `Hash $cfg` unchanged; no `$rec` |
+| 5.10 | Uninstall | The load line and all other lines are still in `$cfg` (hash unchanged); no `$rec` |
+
+Remove the load line from `$cfg` by hand to return to a clean state.
+
+**5B-2: line added by the installer, upgrade, extra line (start: clean state)**
+| # | Do | Expect |
+|---|---|---|
+| 5.11 | Install with the box ticked | One new load line at the end of `$cfg`; `$rec` exists; other lines unchanged |
+| 5.12 | Note `Hash $rec`, run the installer again (upgrade) | `Lines` still 1; `Hash $rec` unchanged |
+| 5.13 | Add a second `plugin load rocketlab` line at the end of `$cfg` by hand, then uninstall | `Lines` is 1 (the one Rocket Lab added is gone, yours stays); every other line unchanged; `$rec` gone |
+
+Delete the remaining load line by hand to return to a clean state.
+
+**5B-3: the file's bytes are preserved (start: clean state)**
+Create a test `plugins.cfg` with a UTF-8 byte order mark, LF line endings, an accented letter and
+**no** final line ending, and keep its bytes:
+```powershell
+$orig = [byte[]](0xEF,0xBB,0xBF) + [Text.Encoding]::UTF8.GetBytes("plugin load someother`nsetting caf" + [char]0xE9)
+[IO.File]::WriteAllBytes($cfg, $orig)
+$origHex = [BitConverter]::ToString($orig)
+```
+| # | Do | Expect |
+|---|---|---|
+| 5.14 | Install with the box ticked, then run `$new = [IO.File]::ReadAllBytes($cfg); [BitConverter]::ToString($new[0..($orig.Length-1)]) -eq $origHex` and `[Text.Encoding]::UTF8.GetString($new[$orig.Length..($new.Length-1)]) | Format-Hex` | First command prints `True` (the original bytes are untouched, BOM included). The added bytes are `0A` then `plugin load rocketlab` then `0A` (an LF to end the unfinished last line, the line, then LF) |
+| 5.15 | Uninstall | `Hash $cfg` equals the hash of the original bytes (`[IO.File]::WriteAllBytes("$env:TEMP\o.bin",$orig); Hash "$env:TEMP\o.bin"`) |
+
+Repeat 5.14 and 5.15 once with CRLF endings and a final CRLF:
+`[IO.File]::WriteAllBytes($cfg, [Text.Encoding]::ASCII.GetBytes("plugin load someother`r`nsetting x`r`n"))`. The added
+text is then `plugin load rocketlab` plus CRLF only, and the file is identical again after the uninstall.
+Restore your own file afterwards (`Copy-Item "$env:USERPROFILE\Desktop\plugins.cfg.mine" $cfg -Force`).
+
+**5B-4: the line was edited, stale and unrecognized records (start: clean state)**
+| # | Do | Expect |
+|---|---|---|
+| 5.16 | Install (box ticked). Add a line **at the top** of `$cfg` by hand (this changes the file before Rocket Lab's line). Note `Hash $cfg`. Uninstall | A message says the file changed and Rocket Lab left it alone; `Hash $cfg` unchanged; `$rec` still exists; the rest is uninstalled |
+| 5.17 | Cleanup: delete one load line in Notepad (the last one), then `Remove-Item $rec`, then `Remove-Item $app -Recurse` if it remains | Clean state |
+| 5.18 | **Stale record.** Install (box ticked). Delete the load line from `$cfg` by hand. Run the installer again | `Lines` is 1 again; a file `autoload-ownership.ini.stale.<time>` is in `$app`; `$rec` exists and is new |
+| 5.19 | Uninstall | `Lines` is 0; `$rec` gone. Cleanup: `Remove-Item "$app\autoload-ownership.ini.stale.*"`, remove `$app` if it remains |
+| 5.20 | **Stale record and your own line.** Install (box ticked). Replace `$cfg` by a copy that has your own `plugin load rocketlab` line at the **top** and Rocket Lab's line removed. Note `Hash $cfg`. Run the installer again | `Hash $cfg` unchanged (your line is respected); the old record was moved to `*.stale.*` |
+| 5.21 | Uninstall | `Hash $cfg` unchanged: your line is still there. Cleanup as in 5.19 |
+| 5.22 | **Unrecognized record.** Install with the box **un**ticked (so `$app` exists). `Set-Content $rec 'hello'`. Note `Hash $cfg`. Run the installer with the box ticked | Finishes with a message about an ownership file it does not recognize; `Hash $cfg` unchanged; `Get-Content $rec` still `hello` |
+| 5.23 | Uninstall | A message says the unrecognized file was left alone; `$rec` still says `hello`; `Hash $cfg` unchanged. Cleanup: `Remove-Item $rec`, remove `$app` if it remains |
+| 5.24 | **Record from an earlier test build.** Create `$app` if needed (install with the box unticked), then `Set-Content "$app\autoload-added.flag" 'x'`. Run the installer with the box ticked | Same as 5.22: message, `$cfg` unchanged, the flag file untouched. Cleanup: delete the flag, uninstall |
+
+**5B-5: BakkesMod moved or unavailable (start: clean state)**
+| # | Do | Expect |
+|---|---|---|
+| 5.25 | Install (box ticked). Close everything. Rename `$bm` to `$bm.moved`. Uninstall | A message says `plugins.cfg` was not found and may still hold the line; `$rec` still exists; the rest is uninstalled. Rename the folder back: the load line is still in `$cfg` |
+| 5.26 | Run the installer again | `Lines` is still 1 (the record is recognized again); then uninstall: `Lines` is 0, `$rec` gone |
+| 5.27 | **Path changed.** Install (box ticked). Check the registry value: `Get-ItemProperty 'HKCU:\Software\BakkesMod\AppPath' -ErrorAction SilentlyContinue`. **If `BakkesModPath` does not exist, skip 5.27 and 5.28** (the installer then always uses `%APPDATA%`). Otherwise write down its value, copy the BakkesMod folder with `Copy-Item $bm "$env:TEMP\bm2" -Recurse`, and point the value at the copy: `Set-ItemProperty 'HKCU:\Software\BakkesMod\AppPath' BakkesModPath "$env:TEMP\bm2"` | The registry now names the copy |
+| 5.28 | (Only if you did 5.27.) Note `Hash "$env:TEMP\bm2\cfg\plugins.cfg"`. Uninstall | The line is removed from the **original** `$cfg` (the path recorded at install), not from the copy: `Hash "$env:TEMP\bm2\cfg\plugins.cfg"` unchanged; `$rec` gone. **Cleanup: restore the registry value to the one you noted**, then `Remove-Item "$env:TEMP\bm2" -Recurse` |
+
+**5B-6: BakkesMod folder with non-ASCII characters (start: clean state)**
+The ownership record is a UTF-8 file, so a path with characters outside the Windows code page must survive. This test points the installer at a copy of BakkesMod whose folder name has an o with two dots and the Greek letter Omega. It edits one registry value (HKCU, current user only) and puts it back at the end.
+| # | Do | Expect |
+|---|---|---|
+| U.1 | Set up (run all of it):<br>`$u = "$env:TEMP\Bakkes M" + [char]0xF6 + "d " + [char]0x3A9`<br>`Copy-Item $bm $u -Recurse`<br>`$key = 'HKCU:\Software\BakkesMod\AppPath'`<br>`$existed = Test-Path $key`<br>`$old = if ($existed) { (Get-ItemProperty $key).BakkesModPath } else { $null }`<br>`New-Item $key -Force \| Out-Null`<br>`Set-ItemProperty $key BakkesModPath $u`<br>`$cfgU = "$u\cfg\plugins.cfg"`<br>`Hash $cfg` (note it) | The copy exists; no `plugin load rocketlab` line in `$cfgU` |
+| U.2 | Install with the box ticked, then: `(Get-Content $rec -Encoding UTF8 \| Where-Object { $_ -like 'Config=*' }) -eq ('Config=' + $cfgU)` and `(Select-String -Path $cfgU -Pattern $load \| Measure-Object).Count` | First prints `True` (the path in the record is exactly the real one, both special characters intact; the console may draw the letters as `?`, ignore that and trust `True`). Second prints `1`. The plugin is in `$u\plugins`. `Hash $cfg` (your real file) unchanged |
+| U.3 | Uninstall | The load line is gone from `$cfgU` and the rest of `$cfgU` is unchanged; `$rec` gone; `Hash $cfg` unchanged (the recorded path was used) |
+| U.4 | **Cleanup (run all of it):**<br>`if ($old) { Set-ItemProperty $key BakkesModPath $old } elseif ($existed) { Remove-ItemProperty $key BakkesModPath -ErrorAction SilentlyContinue } else { Remove-Item $key }`<br>`Remove-Item $u -Recurse -Force`<br>`Get-ItemProperty $key -ErrorAction SilentlyContinue` | The registry value is back as it was before U.1 (or gone, if it did not exist) and the copy is deleted |
+
+### 5C. Plugin backup and rollback (start: clean state, `$bak` missing or empty)
+| # | Do | Expect |
+|---|---|---|
+| 5.29 | Make sure no `RocketLab.dll` is in BakkesMod's `plugins` folder. Install | `$bak` has no `.bak` file. The setup log (`SetupLog`, open it in Notepad) says "No previous Rocket Lab plugin was found, so no backup was necessary" and does **not** say it was stored |
+| 5.30 | Note `$h1 = Hash $dll`. Run the installer again | `$bak` has one `RocketLab-<12 hex>.dll.bak`; `Hash` of it equals `$h1`; log says "safely stored" |
+| 5.31 | Run the installer once more | No new `.bak` file; log says "already stored" |
+| 5.32 | Change the plugin: `[IO.File]::WriteAllBytes($dll, ([IO.File]::ReadAllBytes($dll) + [byte]0))`. Note `$h2 = Hash $dll`. Run the installer | A second `.bak` whose hash is `$h2`; the first is still there; `Hash $dll` is `$h1` again |
+| 5.33 | Rollback by hand: **close both Rocket League and BakkesMod**, then `Copy-Item (Get-ChildItem $bak -Filter '*.dll.bak' | Where-Object { (Hash $_.FullName) -eq $h2 }).FullName $dll -Force` | `Hash $dll` is `$h2`. Run the installer to return to the real plugin: `Hash $dll` is `$h1` |
+| 5.34 | Uninstall, answer No to deleting data | Both `.bak` files still exist |
+| 5.35 | **A backup name already taken.** Install once (so a plugin exists). Work out the name the next backup will get and fill it with other content: `$name = "$bak\RocketLab-" + (Hash $dll).Substring(0,12).ToLower() + ".dll.bak"`, then `New-Item -ItemType Directory $bak -Force; Set-Content $name 'not a plugin'; Set-Content "$bak\notes.txt" 'mine'`. Run the installer | `Hash $name` now equals the plugin's hash; a file `<name>.unexpected.<time>` holds `not a plugin`; `notes.txt` is untouched; the install finished |
+| 5.36 | Install, uninstall, answer Yes | `%LOCALAPPDATA%\RocketLab` (including `$bak`) is gone |
+
+### 5D. Failure handling (each test starts from a clean state; none needs the others)
+**5D-1: backup cannot be made**
+| # | Do | Expect |
+|---|---|---|
+| 5.37 | Rename an existing backup folder out of the way, if there is one: `if (Test-Path $bak) { Rename-Item $bak plugin-backups.moved }`. Make sure the parent folder exists, then put a *file* where the backup folder belongs: `New-Item -ItemType Directory "$env:LOCALAPPDATA\RocketLab" -Force; New-Item $bak -ItemType File -Force`. Put a stand-in plugin in place: `Set-Content $dll 'test plugin'`, and note `Hash $dll` | `$bak` is a file; `$dll` exists |
+| 5.38 | Run the installer | Stops before copying anything with a message that the backup could not be saved; `Hash $dll` unchanged; `$app` not created; `$cfg` unchanged |
+| 5.39 | Restore: `Remove-Item $bak`; if you renamed an earlier folder: `Rename-Item "$env:LOCALAPPDATA\RocketLab\plugin-backups.moved" plugin-backups`. Then `Remove-Item $dll` (the stand-in) | Your earlier backups are back, none lost |
+
+**5D-2: plugin in use, and the file handle is always closed**
+The installer tests whether the plugin file can be opened for writing before it replaces it. It uses
+Windows file handles, declared with pointer-sized types (they are 8 bytes wide in a 64-bit program).
+Setup itself is the default 32-bit Setup program on 64-bit Windows; the declarations are correct for
+either width. These tests show the behavior, not the declarations. Two branches cannot be provoked on a normal PC and are checked by reading the code only: CloseHandle failing (the install then stops) and the failure value not coming back as expected (the install then stops, after closing anything that could be open).
+| # | Do | Expect |
+|---|---|---|
+| H.1 | **Not locked.** Install once, then run the installer again with nothing holding the plugin (this is tests 5.30 to 5.32 too). Open the setup log (`SetupLog`) in Notepad | The install succeeds. The log has **no** line "cannot be opened for writing" and **no** "CloseHandle failed" |
+| H.2 | **The check does not leave the file locked.** Straight after H.1: `$t = [IO.File]::Open($dll,'Open','ReadWrite','None'); $t.Close()` | No error: nothing is still holding the plugin, so the installer's test handle was closed |
+| H.3 | **Locked.** Hold the plugin open: `$fs = [IO.File]::Open($dll,'Open','Read','Read')`. Note `Hash $dll`. Run the installer | Stops with "is in use, cannot be written to, or could not be checked"; `Hash $dll` unchanged; no new `.bak`; the log has "cannot be opened for writing". Then `$fs.Close()` |
+| H.4 | Run the installer again right after H.3 | The install now succeeds (the earlier refusal left nothing locked and nothing half-done) |
+| H.5 | **Really loaded by a program (optional).** Load the plugin into PowerShell: `Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll",CharSet=CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string f); [DllImport("kernel32.dll")] public static extern bool FreeLibrary(System.IntPtr h);'; $lib = [W.K]::LoadLibraryW($dll); $lib`. If the number printed is `0` the plugin cannot be loaded outside the game: skip this test and tell me. Otherwise run the installer | Stops with the same "is in use" message and `Hash $dll` unchanged. Then `[W.K]::FreeLibrary($lib)` and close that PowerShell window |
+
+**5D-3: ownership record cannot be written (start: clean state)**
+| # | Do | Expect |
+|---|---|---|
+| 5.41 | `New-Item -ItemType Directory $rec -Force` (a folder where the record file must go). Note `Hash $cfg`. Install with the box ticked | Install finishes and shows a message that automatic loading could not be set up and `plugins.cfg` was not changed. `Hash $cfg` unchanged; `Lines` is 0; `Spares` is empty |
+| 5.42 | Cleanup: uninstall, then `Remove-Item $app -Recurse -Force` | Clean state |
+
+**5D-4: plugins.cfg cannot be written (start: clean state)**
+| # | Do | Expect |
+|---|---|---|
+| 5.43 | Note `Hash $cfg`, then `attrib +R $cfg`. Install with the box ticked | Install finishes with the "could not be set up" message mentioning `plugins.cfg`. `Hash $cfg` unchanged; `Lines` is 0; **no `$rec`**; `Spares` is empty (or, if one remains, the message named it) |
+| 5.44 | Cleanup: `attrib -R $cfg`, uninstall | Clean state |
+
+**5D-5: the line cannot be removed at uninstall (start: clean state)**
+| # | Do | Expect |
+|---|---|---|
+| 5.45 | Install with the box ticked. Note `Hash $cfg`, then `attrib +R $cfg`. Uninstall | The rest is uninstalled. A message says the line could not be removed and how to finish by hand. `Hash $cfg` unchanged; **`$rec` still exists** |
+| 5.46 | Follow the message: `attrib -R $cfg`, delete one load line in Notepad, `Remove-Item $rec`, remove `$app` if it remains, delete any `plugins.cfg.rocketlab-*` file | Clean state; no other lines changed |
+
+**5D-6: the record cannot be removed after the line was removed (start: clean state)**
+| # | Do | Expect |
+|---|---|---|
+| 5.47 | Install with the box ticked. Hold the record: `$fs = [IO.File]::Open($rec,'Open','Read','Read')`. Uninstall | The line is gone from `$cfg`; a message says the record could not be deleted and to delete it yourself |
+| 5.48 | `$fs.Close()`, `Remove-Item $rec` (or any `autoload-ownership.ini.*` file), remove `$app` if it remains | Clean state |
+
+**5D-7: process detection fails (Windows Sandbox or a disposable virtual machine ONLY, never your own PC)**
+Turning WMI off can break other programs. Do this only in a throw-away Windows installation that
+has Inno Setup's installer copied in: as administrator, `Set-Service winmgmt -StartupType Disabled; Stop-Service winmgmt -Force`.
+| # | Do | Expect |
+|---|---|---|
+| 5.49 | Run `RocketLab-Setup.exe` | Stops with a message that it could not check whether Rocket League and BakkesMod are running; nothing is installed |
+| 5.50 | (If installed earlier) uninstall | Stops with the same message; nothing removed |
+
+### 5E. Uninstall in detail (start: clean state)
+| # | Do | Expect |
+|---|---|---|
+| 5.51 | Install. Start Rocket League. Uninstall | Refuses with "Please close Rocket League"; everything still installed. Close the game |
+| 5.52 | Silent uninstall. Run `$p = Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LOG' -Wait -PassThru; $p.ExitCode` | Exit code `0`; program, plugin and load line gone; `%LOCALAPPDATA%\RocketLab` (settings, backups) **kept** |
+| 5.52a | **Reinstall first**, because 5.52 removed Rocket Lab: run the installer (box ticked). Start Rocket League. Run the same silent uninstall command as in 5.52 | Nothing is removed (program, plugin, load line all still there); note the exit code and send it. `SetupLog` (newest "Setup Log" in `%TEMP%`) says Rocket League must be closed. Close the game, then uninstall normally to return to a clean state |
+| 5.53 | Install. Hold a data file open: `New-Item "$env:LOCALAPPDATA\RocketLab\hold.txt" -Force; $fs = [IO.File]::Open("$env:LOCALAPPDATA\RocketLab\hold.txt",'Open','Read','Read')`. Uninstall and answer **Yes** to deleting data | A message says some data could not be deleted and names the folder; the app itself is uninstalled. Then `$fs.Close()` and delete the folder |
+
+## 6. Clean machine (required before giving it to anyone)
+Use a PC, virtual machine or Windows Sandbox with **no** .NET, Visual Studio, CMake or SDKs.
+For Sandbox see `Installer/test-on-clean-windows.wsb.template`.
+
+| # | Do | Expect |
+|---|---|---|
+| 6.1 | Install without BakkesMod | Warns; app installs and runs; Status says BakkesMod is missing |
+| 6.2 | Open every page, import a copied replay | Works with no extra downloads |
+| 6.3 | On a clean PC with Rocket League and BakkesMod: install with the installer only (no scripts from this project) and repeat 3.1-3.2 using the plugin the installer put in place | Works |
+| 6.4 | On that PC, uninstall (keep data), install again | History and settings still there; one load line; the plugin backup folder survived |
+| 6.5 | Windows on Arm (if you have one): run `RocketLab-Setup.exe` | Refuses to install: this release is x64 only. It is not supported there until Rocket League, BakkesMod and the plugin are tested together |
+
+## Send me
+```powershell
+.\Scripts\Development\collect_diagnostics.ps1
+```
+plus which numbered steps passed or failed, `PerfResults` and, from part 5,
+`dist\native_dependencies.txt` (written by every build, including a failed one). The zip contains logs, not your history database.
+The companion log can contain replay file paths, which include your Windows user name.
+
